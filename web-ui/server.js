@@ -47,18 +47,35 @@ function atomicWrite(file, value) {
     fs.chmodSync(file, 0o600)
 }
 
-function running() {
+// 读取锁文件里的 PID（锁由官方 run_daily.sh 写入）
+function lockOwner() {
     try {
-        const pid = Number(fs.readFileSync(lockFile, 'utf8'))
-        process.kill(pid, 0)
-        return true
+        const pid = Number(fs.readFileSync(lockFile, 'utf8').trim())
+        return Number.isInteger(pid) && pid > 0 ? pid : null
+    } catch { return null }
+}
+
+// 校验该 PID 确实是 run_daily.sh，避免容器重启后 /tmp 残留锁 + PID 复用造成假 RUNNING
+function isRunDailyProcess(pid) {
+    try {
+        const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ')
+        return cmdline.includes('run_daily.sh')
     } catch { return false }
 }
 
+function running() {
+    const pid = lockOwner()
+    if (!pid) return false
+    try { process.kill(pid, 0) } catch { return false }
+    // 非 Linux（本地调试）没有 /proc，退化为主机存活判断
+    if (!fs.existsSync('/proc')) return true
+    return isRunDailyProcess(pid)
+}
+
 function stopRunner() {
-    let pid
-    try { pid = Number(fs.readFileSync(lockFile, 'utf8')) } catch { return false }
-    if (!Number.isInteger(pid) || pid <= 0) return false
+    if (!running()) return false
+    const pid = lockOwner()
+    if (!pid) return false
     try {
         process.kill(-pid, 'SIGTERM')
     } catch {
@@ -182,6 +199,8 @@ function launchRun() {
         stdio: 'ignore',
         env: { ...process.env, SKIP_RANDOM_SLEEP: 'true' }
     })
+    // 不监听 error 的话，脚本缺失会抛未捕获异常直接把 web-ui 打死
+    child.on('error', error => console.error(`[web-ui] 启动任务失败: ${error.message}`))
     child.unref()
     return true
 }

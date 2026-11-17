@@ -132,17 +132,19 @@ function tailLog() {
 //  默认不开启。配置持久化到 dist/config/schedule.json，容器重启不丢。
 //  到点只会触发 run_daily.sh（与「立即运行」同一入口，复用其锁与随机延迟）。
 // ─────────────────────────────────────────────────────────────────────────────
-const DEFAULT_SCHEDULE = { enabled: false, mode: 'daily', intervalValue: 6, intervalUnit: 'hours', time: '07:00' }
+const DEFAULT_SCHEDULE = { enabled: false, mode: 'daily', intervalValue: 6, intervalUnit: 'hours', time: '07:00', lastFireAt: 0 }
 
+// 磁盘配置一律走 normalize：旧版本/手工编辑导致的缺字段会让 nextRunAt 算出 NaN，
+// 而 setTimeout(fn, NaN) 等于立即执行 → 0 毫秒死循环并反复拉起任务。
 function readSchedule() {
     const value = readJson(scheduleFile, null)
-    if (value && typeof value === 'object') return value
-    return { ...DEFAULT_SCHEDULE }
+    if (!value || typeof value !== 'object') return { ...DEFAULT_SCHEDULE }
+    return normalizeSchedule(value)
 }
 
-function normalizeSchedule(input) {
+function normalizeSchedule(input, previous = null) {
     const value = { ...DEFAULT_SCHEDULE }
-    if (typeof input !== 'object' || input === null) return value
+    if (typeof input !== 'object' || input === null) input = {}
 
     value.enabled = input.enabled === true
     value.mode = input.mode === 'interval' ? 'interval' : 'daily'
@@ -153,11 +155,24 @@ function normalizeSchedule(input) {
         value.intervalValue = intervalValue
         const unit = String(input.intervalUnit || 'hours')
         value.intervalUnit = ['minutes', 'hours', 'days'].includes(unit) ? unit : 'hours'
+        // 保留另一种模式的时间设置，避免来回切换丢配置
+        const time = String(input.time || '')
+        if (/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) value.time = time
     } else {
         let time = String(input.time || '')
         if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) time = DEFAULT_SCHEDULE.time
         value.time = time
+        let intervalValue = Number(input.intervalValue)
+        if (Number.isInteger(intervalValue) && intervalValue >= 1) value.intervalValue = intervalValue
+        const unit = String(input.intervalUnit || 'hours')
+        if (['minutes', 'hours', 'days'].includes(unit)) value.intervalUnit = unit
     }
+
+    // 上次触发时间：前端提交时通常不带，沿用旧值，否则补跑判断会失真
+    const lastFireAt = input.lastFireAt === undefined
+        ? Number((previous && previous.lastFireAt) || 0)
+        : Number(input.lastFireAt)
+    value.lastFireAt = Number.isFinite(lastFireAt) && lastFireAt > 0 ? lastFireAt : 0
     return value
 }
 
@@ -205,24 +220,38 @@ function launchRun() {
     return true
 }
 
-// 调度触发回调
+// setTimeout 的上限是 24 天，这里只用 24h 做分片，避免一次性排一个超长定时器；
+// 分片醒来时若还没到点，只重新布防，不执行任务。
+const MAX_TIMEOUT = 24 * 60 * 60 * 1000
+
+function armTimer() {
+    if (scheduler.timer) { clearTimeout(scheduler.timer); scheduler.timer = null }
+    if (!scheduler.schedule.enabled || scheduler.nextAt <= 0) return
+    const wait = Math.max(0, scheduler.nextAt - Date.now())
+    scheduler.timer = setTimeout(onTimer, Math.min(wait, MAX_TIMEOUT))
+}
+
+// 分片到期：真到点才触发，否则重新布防（间隔 > 24h 的场景靠这里兜住）
+function onTimer() {
+    scheduler.timer = null
+    if (!scheduler.schedule.enabled) { scheduler.nextAt = 0; return }
+    if (Date.now() < scheduler.nextAt) return armTimer()
+    schedulerFire()
+}
+
+// 调度触发回调：到点执行一轮，并从此刻起排下一轮
 function schedulerFire() {
+    scheduler.schedule = { ...scheduler.schedule, lastFireAt: Date.now() }
+    try { writeSchedule(scheduler.schedule) } catch (error) { console.error(`[web-ui] 调度状态写入失败: ${error.message}`) }
     // 任务已在进行则跳过本轮，等待下一轮
     if (!running()) launchRun()
-    scheduleTimer()
+    scheduler.nextAt = nextRunAt(scheduler.schedule)
+    armTimer()
 }
 
 function scheduleTimer() {
-    if (scheduler.timer) { clearTimeout(scheduler.timer); scheduler.timer = null }
-    if (!scheduler.schedule.enabled) {
-        scheduler.nextAt = 0
-        return
-    }
-    // 上限 24h，避免 interval 字段被极端值设置后 setInterval 溢出
-    scheduler.nextAt = nextRunAt(scheduler.schedule)
-    const wait = Math.max(0, scheduler.nextAt - Date.now())
-    const capped = Math.min(wait, 24 * 60 * 60 * 1000)
-    scheduler.timer = setTimeout(schedulerFire, capped)
+    scheduler.nextAt = scheduler.schedule.enabled ? nextRunAt(scheduler.schedule) : 0
+    armTimer()
 }
 
 function applySchedule(schedule) {
@@ -232,18 +261,52 @@ function applySchedule(schedule) {
     return schedule
 }
 
+// 容器停机期间错过的时间点：今天的目标时刻已过、调度器上次触发早于该时刻、
+// 且日志在目标时刻之后没有更新（官方 cron 也没跑过），才允许开机后补跑一次。
+function catchUpPending() {
+    const schedule = scheduler.schedule
+    if (!schedule.enabled) return false
+    const now = Date.now()
+    const last = Number(schedule.lastFireAt || 0)
+    if (schedule.mode === 'interval') return last > 0 && now - last >= intervalMs(schedule)
+
+    const [hour, minute] = schedule.time.split(':').map(Number)
+    const target = new Date()
+    target.setHours(hour, minute, 0, 0)
+    if (!Number.isFinite(target.getTime()) || now < target.getTime()) return false
+    if (last >= target.getTime()) return false
+    try {
+        if (fs.statSync(logFile).mtimeMs >= target.getTime()) return false
+    } catch { /* 没有日志就当作没跑过 */ }
+    return true
+}
+
+function startScheduler() {
+    if (catchUpPending()) {
+        console.log('[web-ui] 检测到今日计划未执行，60 秒后补跑一次')
+        scheduler.nextAt = Date.now() + 60 * 1000
+        return armTimer()
+    }
+    scheduleTimer()
+}
+
 // 启动时加载磁盘配置
-scheduleTimer()
+startScheduler()
 
 // 返回给前端的调度状态：配置 + 下次运行时刻（可读）
 function scheduleState() {
     const info = { ...scheduler.schedule }
-    if (scheduler.schedule.enabled && scheduler.nextAt > 0) {
+    if (scheduler.schedule.enabled && scheduleValid(scheduler.nextAt)) {
         info.nextRun = new Date(scheduler.nextAt).toISOString()
     } else {
         info.nextRun = null
     }
+    info.lastRun = info.lastFireAt ? new Date(info.lastFireAt).toISOString() : null
     return info
+}
+
+function scheduleValid(timestamp) {
+    return Number.isFinite(timestamp) && timestamp > 0
 }
 
 async function api(req, res, pathname) {
@@ -251,7 +314,7 @@ async function api(req, res, pathname) {
     if (pathname === '/api/schedule' && req.method === 'GET') return json(res, 200, scheduleState())
     if (pathname === '/api/schedule' && req.method === 'PUT') {
         let schedule
-        try { schedule = normalizeSchedule(await body(req)) } catch (error) { return json(res, 400, { error: error.message }) }
+        try { schedule = normalizeSchedule(await body(req), scheduler.schedule) } catch (error) { return json(res, 400, { error: error.message }) }
         applySchedule(schedule)
         return json(res, 200, scheduleState())
     }
